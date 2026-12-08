@@ -4,7 +4,6 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>提高缓存命中 · 实时运行看板</title>
-<script src="/api/plugin/page/bridge-sdk.js"></script>
 <style>
   :root {
     --bg: #f8fafc;
@@ -368,12 +367,6 @@
     return parts.length >= 3 ? parts[parts.length - 1] : s;
   }
 
-  window.selectSession = function (umo) {
-    selectedUmo = umo;
-    try { localStorage.setItem("co_selected_umo", umo); } catch (e) {}
-    render();
-  };
-
   function getBridge() {
     return window.AstrBotPluginPage || window.AstrBotPluginView;
   }
@@ -402,7 +395,7 @@
     if (api && typeof api.apiGet === "function") {
       return await api.apiGet("status");
     }
-    const resp = await fetch("/astrbot_plugin_cache_optimizer/status");
+    const resp = await fetch("/api/v1/plugins/extensions/astrbot_plugin_cache_optimizer/status");
     if (!resp.ok) throw new Error("HTTP " + resp.status);
     return await resp.json();
   }
@@ -494,11 +487,10 @@
     }
     const tabsBox = document.getElementById("session-tabs");
     if (sessions.length) {
-      let tabsHtml = '<button class="tab-btn' + (selectedUmo === "ALL" ? ' active' : '') + '" onclick="window.selectSession(\'ALL\')">全部 (' + sessions.length + ')</button>';
+      let tabsHtml = '<button class="tab-btn' + (selectedUmo === "ALL" ? ' active' : '') + '" data-umo="ALL">全部 (' + sessions.length + ')</button>';
       sessions.forEach(function (s) {
         const active = selectedUmo === s.umo ? ' active' : '';
-        const safeUmo = esc(s.umo).replace(/'/g, "&#39;");
-        tabsHtml += '<button class="tab-btn' + active + '" title="' + esc(s.umo) + '" onclick="window.selectSession(\'' + safeUmo + '\')">' + esc(shortUmo(s.umo)) + '</button>';
+        tabsHtml += '<button class="tab-btn' + active + '" title="' + esc(s.umo) + '" data-umo="' + esc(s.umo) + '">' + esc(shortUmo(s.umo)) + '</button>';
       });
       if (tabsHtml !== lastTabsHtml) {
         tabsBox.innerHTML = tabsHtml;
@@ -551,6 +543,16 @@
       }).join("") + '</div>';
     }
   }
+
+  document.getElementById("session-tabs").addEventListener("click", function (e) {
+    const btn = e.target.closest(".tab-btn[data-umo]");
+    if (!btn) return;
+    const umo = btn.getAttribute("data-umo");
+    if (umo == null) return;
+    selectedUmo = umo;
+    try { localStorage.setItem("co_selected_umo", umo); } catch (err) {}
+    render();
+  });
 
   load();
   setInterval(render, 1000);

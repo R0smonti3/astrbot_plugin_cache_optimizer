@@ -34,8 +34,9 @@ class DummyContext:
 
 
 class DummyReq:
-    def __init__(self, contexts: list[dict]):
+    def __init__(self, contexts: list[dict], system_prompt: str | None = None):
         self.contexts = contexts
+        self.system_prompt = system_prompt
 
 
 class DummyResp:
@@ -248,13 +249,29 @@ class TestCacheOptimizer(unittest.TestCase):
         c, o = _extract_usage_tokens(openai_usage)
         self.assertEqual((c, o), (1000, 500))
 
-        # 3. Claude (cache_read_input_tokens + input_tokens)
-        claude_usage = {
-            "input_tokens": 2000,
+        # 3. Claude (input_tokens 不包含 cache_read_input_tokens 与 cache_creation_input_tokens)
+        claude_usage_read = {
+            "input_tokens": 400,
             "cache_read_input_tokens": 1600,
         }
-        c, o = _extract_usage_tokens(claude_usage)
+        c, o = _extract_usage_tokens(claude_usage_read)
         self.assertEqual((c, o), (1600, 400))
+
+        claude_usage_full = {
+            "input_tokens": 50,
+            "cache_read_input_tokens": 1600,
+            "cache_creation_input_tokens": 350,
+        }
+        c, o = _extract_usage_tokens(claude_usage_full)
+        self.assertEqual((c, o), (1600, 400))
+
+        claude_usage_create_only = {
+            "input_tokens": 50,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 1200,
+        }
+        c, o = _extract_usage_tokens(claude_usage_create_only)
+        self.assertEqual((c, o), (0, 1250))
 
         # 4. Gemini (cached_content_token_count + prompt_token_count)
         gemini_usage = {
@@ -361,6 +378,73 @@ class TestCacheOptimizer(unittest.TestCase):
         self.assertEqual(len(outputs), 1)
         self.assertIn("上一轮剪切时间:", outputs[0])
         self.assertIn("裁掉 6 轮", outputs[0])
+
+    def test_system_prompt_warning_exposure_and_auto_clear(self):
+        """场景 10：System Prompt 动态时间戳告警透出到 _status_payload 与 /cache_opt，并在恢复静态后自动消除"""
+        import asyncio
+
+        class DummyEvent:
+            def __init__(self, umo: str):
+                self.unified_msg_origin = umo
+                self.message_str = "/cache_opt"
+
+            def is_admin(self):
+                return True
+
+            def plain_result(self, text):
+                return text
+
+        async def run_cmd(plugin: CacheOptimizerPlugin, ev: DummyEvent) -> str:
+            out = []
+            async for r in plugin.cmd_cache_opt(ev):
+                out.append(r)
+            return out[0]
+
+        umo = "qq:GroupMessage:sp_test"
+        ev = DummyEvent(umo)
+
+        # 未见过的会话查询 /cache_opt 不应凭空写入 _session_stats
+        _ = asyncio.run(run_cmd(self.plugin, DummyEvent("unseen_umo")))
+        self.assertNotIn("unseen_umo", self.plugin._session_stats)
+
+        # 1. 发送带秒级动态时间戳的 system_prompt
+        bad_req = DummyReq(
+            contexts=[{"role": "user", "content": "hi"}],
+            system_prompt="你是助手。当前时间：2026-11-06 21:05:00，请回答。",
+        )
+        asyncio.run(self.plugin.on_llm_request(ev, bad_req))
+
+        payload = self.plugin._status_payload()
+        self.assertEqual(payload["diag_status"], "warning")
+        self.assertTrue(any("击穿失效" in m for m in payload["diag_messages"]))
+
+        cmd_out = asyncio.run(run_cmd(self.plugin, ev))
+        self.assertIn("检测到配置风险", cmd_out)
+        self.assertIn("击穿失效", cmd_out)
+
+        # 验证 unknown 配置下也不会混入 unknown 占位提示
+        unknown_plugin = CacheOptimizerPlugin(DummyContext(raw_cfg={}), {"enabled": True})
+        asyncio.run(unknown_plugin.on_llm_request(ev, bad_req))
+        unknown_payload = unknown_plugin._status_payload()
+        self.assertEqual(unknown_payload["diag_status"], "warning")
+        self.assertFalse(any("无法读取" in m for m in unknown_payload["diag_messages"]))
+        unknown_cmd_out = asyncio.run(run_cmd(unknown_plugin, ev))
+        self.assertIn("检测到配置风险", unknown_cmd_out)
+        self.assertNotIn("无法读取", unknown_cmd_out)
+
+        # 2. 后续请求改为静态 system_prompt 后，告警应自动清除
+        good_req = DummyReq(
+            contexts=[{"role": "user", "content": "hi2"}],
+            system_prompt="你是固定人设助手。",
+        )
+        asyncio.run(self.plugin.on_llm_request(ev, good_req))
+
+        cleared_payload = self.plugin._status_payload()
+        self.assertEqual(cleared_payload["diag_status"], "healthy")
+        self.assertEqual(cleared_payload["diag_messages"], [])
+
+        cleared_cmd_out = asyncio.run(run_cmd(self.plugin, ev))
+        self.assertIn("当前会话框架配置无冲突", cleared_cmd_out)
 
 
 if __name__ == "__main__":

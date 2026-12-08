@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import re
 import time
 from datetime import datetime
@@ -38,16 +37,23 @@ def _extract_usage_tokens(usage: Any) -> tuple[int, int]:
     if c or o:
         return int(c or 0), int(o or 0)
 
-    # 2. OpenAI 规范 (prompt_tokens_details.cached_tokens)
+    # 2. Anthropic / Claude 原生规范 (input_tokens 不包含 cache_read 与 cache_creation)
+    cache_read = get("cache_read_input_tokens")
+    cache_creation = get("cache_creation_input_tokens")
+    if cache_read or cache_creation:
+        return int(cache_read or 0), int(get("input_tokens") or 0) + int(cache_creation or 0)
+
+    # 3. OpenAI 规范 (prompt_tokens_details.cached_tokens)
     pt = get("prompt_tokens") or get("prompt_token_count") or get("input_tokens") or 0
     details = get("prompt_tokens_details")
+    c = 0
     if details:
         det_get = lambda k: details.get(k, 0) if isinstance(details, dict) else getattr(details, k, 0)
         c = det_get("cached_tokens")
 
-    # 3. Claude / Gemini 规范
+    # 4. Gemini 规范
     if not c:
-        c = get("cache_read_input_tokens") or get("cached_content_token_count")
+        c = get("cached_content_token_count")
 
     cached = int(c or 0)
     total_prompt = int(pt or 0)
@@ -72,6 +78,21 @@ def _check_system_prompt_timestamp(system_prompt: str | None) -> list[str]:
             "强烈建议将动态时间戳移至最新用户消息末尾，而不是写在 System Prompt 中。"
         ]
     return []
+
+
+def _merge_sp_warnings(
+    status: str, diag_msgs: list[str], sp_warnings: list[str]
+) -> tuple[str, list[str]]:
+    """将 System Prompt 告警合并进配置诊断结果（非 warning 状态时直接替换占位说明）。"""
+    if not sp_warnings:
+        return status, diag_msgs
+    if status != "warning":
+        return "warning", list(sp_warnings)
+    merged = list(diag_msgs)
+    for w in sp_warnings:
+        if w not in merged:
+            merged.append(w)
+    return "warning", merged
 
 
 def _format_eviction_time(ts: float | int) -> str:
@@ -143,6 +164,7 @@ class CacheOptimizerPlugin(Star):
                 "last_request_ts": 0.0,
                 "last_eviction_ts": 0.0,
                 "last_eviction_turns": 0,
+                "sp_warnings": [],
             }
         return self._session_stats[umo]
 
@@ -238,7 +260,9 @@ class CacheOptimizerPlugin(Star):
         s_stat = self._get_session_stat(umo)
         s_stat["requests"] += 1
         s_stat["last_request_ts"] = now_ts
-        self._check_framework_config(umo, getattr(req, "system_prompt", None))
+        system_prompt = getattr(req, "system_prompt", None)
+        s_stat["sp_warnings"] = _check_system_prompt_timestamp(system_prompt)
+        self._check_framework_config(umo, system_prompt)
 
         # 核心：阶梯式历史裁剪（随 AstrBot 正常流程写回数据库）
         self._apply_chunked_eviction(req, umo)
@@ -366,6 +390,12 @@ class CacheOptimizerPlugin(Star):
 
         last_ev_ts = float(self._stats.get("last_eviction_ts") or 0.0)
         diag_status, diag_msgs = self._diagnose_framework_config(None)
+        sp_warnings: list[str] = []
+        for s in self._session_stats.values():
+            for w in s.get("sp_warnings", []):
+                if w not in sp_warnings:
+                    sp_warnings.append(w)
+        diag_status, diag_msgs = _merge_sp_warnings(diag_status, diag_msgs, sp_warnings)
 
         sessions = []
         for umo, s in self._session_stats.items():
@@ -486,6 +516,8 @@ class CacheOptimizerPlugin(Star):
 
         # 实时检测当前会话的框架配置健康状态
         status, diag_msgs = self._diagnose_framework_config(umo)
+        sp_warnings = self._session_stats.get(umo, {}).get("sp_warnings", [])
+        status, diag_msgs = _merge_sp_warnings(status, diag_msgs, sp_warnings)
         if status == "warning":
             diag_str = "【配置健康诊断】⚠️ 检测到配置风险：\n" + "\n".join(f"- {w}" for w in diag_msgs)
         elif status == "healthy":
